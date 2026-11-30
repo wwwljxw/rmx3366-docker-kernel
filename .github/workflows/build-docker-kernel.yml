@@ -1,0 +1,382 @@
+name: Build RMX3366 Docker + KernelSU Kernel (4.19.325)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "Upstream kernel branch (used when not running in a kernel fork)"
+        required: false
+        default: "lineage-23.2"
+        type: string
+      localversion:
+        description: "Kernel localversion suffix"
+        required: false
+        default: "-Entropy-1.5-docker-ksu"
+        type: string
+      disable_lto_cfi:
+        description: "Fallback: disable ThinLTO + CFI if troubleshooting build/runtime"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Maximize free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi git \
+            libelf-dev libssl-dev python3 tar xz-utils zip zstd
+
+      - name: Prepare kernel source tree
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/Makefile" ] && [ -f "$GITHUB_WORKSPACE/arch/arm64/configs/vendor/kona-perf_defconfig" ]; then
+            echo "Detected RMX3366 kernel fork directly in workspace."
+            KERNEL_DIR="$GITHUB_WORKSPACE"
+          else
+            BRANCH="${{ inputs.kernel_branch || 'lineage-23.2' }}"
+            echo "Standalone repo detected; shallow-cloning upstream branch: $BRANCH"
+            git clone --depth 1 --branch "$BRANCH" \
+              https://github.com/RMX3366-Development/android_kernel_oppo_sm8250.git \
+              "$GITHUB_WORKSPACE/kernel_src"
+            KERNEL_DIR="$GITHUB_WORKSPACE/kernel_src"
+          fi
+          echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
+          head -n 5 "$KERNEL_DIR/Makefile"
+
+      - name: Download AOSP Clang 20 (r547379)
+        run: |
+          mkdir -p "$HOME/clang"
+          curl -fSL --retry 5 --retry-delay 5 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" \
+            | tar -xz -C "$HOME/clang"
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          "$HOME/clang/bin/clang" --version
+          "$HOME/clang/bin/ld.lld" --version
+
+      - name: Integrate rsuntk/KernelSU (compatible with official KernelSU 3.2.2)
+        run: |
+          cd "$KERNEL_DIR"
+          rm -rf KernelSU drivers/kernelsu
+          git clone --depth 1 --branch master https://github.com/rsuntk/KernelSU.git KernelSU
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "=== Verify official me.weishu.kernelsu signature hash ==="
+          grep -E "KSU_VERSION|KSU_PACKAGE_NAME|KSU_EXPECTED_SIZE|KSU_EXPECTED_HASH" KernelSU/kernel/Makefile
+          grep -q "c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6" KernelSU/kernel/Makefile
+
+      - name: Apply 4.19 cgroup noprefix dual-file patch (fixes runc cpuset.cpus/mems)
+        run: |
+          python3 - << 'PYEOF'
+          import os, pathlib
+
+          kdir = pathlib.Path(os.environ["KERNEL_DIR"])
+          cgroup_c = kdir / "kernel/cgroup/cgroup.c"
+          src = cgroup_c.read_text(encoding="utf-8")
+
+          marker = "kn_prefixed = __kernfs_create_file("
+          if marker in src:
+              print("cgroup.c noprefix dual-file patch already present, skipping.")
+          else:
+              rm_target = (
+                  "\tkernfs_remove_by_name(cgrp->kn, cgroup_file_name(cgrp, cft, name));\n"
+                  "}\n"
+              )
+              rm_replacement = (
+                  "\tkernfs_remove_by_name(cgrp->kn, cgroup_file_name(cgrp, cft, name));\n"
+                  "\n"
+                  "\tif ((cgrp->root->flags & CGRP_ROOT_NOPREFIX) && cft->ss &&\n"
+                  "\t    !(cft->flags & CFTYPE_NO_PREFIX) && !cft->file_offset) {\n"
+                  "\t\tchar prefixed[CGROUP_FILE_NAME_MAX];\n"
+                  "\n"
+                  "\t\tsnprintf(prefixed, CGROUP_FILE_NAME_MAX, \"%s.%s\",\n"
+                  "\t\t\t cgroup_on_dfl(cgrp) ? cft->ss->name : cft->ss->legacy_name,\n"
+                  "\t\t\t cft->name);\n"
+                  "\t\tkernfs_remove_by_name(cgrp->kn, prefixed);\n"
+                  "\t}\n"
+                  "}\n"
+              )
+              assert src.count(rm_target) == 1, f"Expected 1 cgroup_rm_file match, found {src.count(rm_target)}"
+              src = src.replace(rm_target, rm_replacement, 1)
+
+              add_target = (
+                  "\t\tspin_lock_irq(&cgroup_file_kn_lock);\n"
+                  "\t\tcfile->kn = kn;\n"
+                  "\t\tspin_unlock_irq(&cgroup_file_kn_lock);\n"
+                  "\t}\n"
+                  "\n"
+                  "\treturn 0;\n"
+                  "}\n"
+              )
+              add_replacement = (
+                  "\t\tspin_lock_irq(&cgroup_file_kn_lock);\n"
+                  "\t\tcfile->kn = kn;\n"
+                  "\t\tspin_unlock_irq(&cgroup_file_kn_lock);\n"
+                  "\t}\n"
+                  "\n"
+                  "\tif ((cgrp->root->flags & CGRP_ROOT_NOPREFIX) && cft->ss &&\n"
+                  "\t    !(cft->flags & CFTYPE_NO_PREFIX) && !cft->file_offset) {\n"
+                  "\t\tchar prefixed[CGROUP_FILE_NAME_MAX];\n"
+                  "\t\tstruct kernfs_node *kn_prefixed;\n"
+                  "\n"
+                  "\t\tsnprintf(prefixed, CGROUP_FILE_NAME_MAX, \"%s.%s\",\n"
+                  "\t\t\t cgroup_on_dfl(cgrp) ? cft->ss->name : cft->ss->legacy_name,\n"
+                  "\t\t\t cft->name);\n"
+                  "\t\tkn_prefixed = __kernfs_create_file(cgrp->kn, prefixed,\n"
+                  "\t\t\t\t\t\t   cgroup_file_mode(cft),\n"
+                  "\t\t\t\t\t\t   GLOBAL_ROOT_UID, GLOBAL_ROOT_GID,\n"
+                  "\t\t\t\t\t\t   0, cft->kf_ops, cft,\n"
+                  "\t\t\t\t\t\t   NULL, key);\n"
+                  "\t\tif (!IS_ERR(kn_prefixed))\n"
+                  "\t\t\tcgroup_kn_set_ugid(kn_prefixed);\n"
+                  "\t}\n"
+                  "\n"
+                  "\treturn 0;\n"
+                  "}\n"
+              )
+              assert src.count(add_target) == 1, f"Expected 1 cgroup_add_file match, found {src.count(add_target)}"
+              src = src.replace(add_target, add_replacement, 1)
+
+              cgroup_c.write_text(src, encoding="utf-8")
+              print("Successfully patched kernel/cgroup/cgroup.c")
+          PYEOF
+          git -C "$KERNEL_DIR" diff kernel/cgroup/cgroup.c
+
+      - name: Write vendor/docker.config and localversion-entropy
+        run: |
+          cd "$KERNEL_DIR"
+          LOCALVER="${{ inputs.localversion || '-Entropy-1.5-docker-ksu' }}"
+          printf '%s\n' "$LOCALVER" > localversion-entropy
+
+          cat << 'EOF' > arch/arm64/configs/vendor/docker.config
+          # Docker Core Mandatory
+          CONFIG_PID_NS=y
+          CONFIG_SYSVIPC=y
+          CONFIG_IPC_NS=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_USER_NS=y
+          CONFIG_CGROUP_DEVICE=y
+          CONFIG_CGROUP_PIDS=y
+          CONFIG_CFS_BANDWIDTH=y
+          CONFIG_BRIDGE_NETFILTER=y
+          CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+
+          # Recommended Container Enhancements
+          CONFIG_BLK_DEV_THROTTLING=y
+          CONFIG_CGROUP_PERF=y
+          CONFIG_NET_CLS_CGROUP=y
+          CONFIG_CGROUP_NET_PRIO=y
+          CONFIG_VXLAN=y
+          CONFIG_MACVLAN=y
+          CONFIG_IPVLAN=y
+          CONFIG_BRIDGE_VLAN_FILTERING=y
+          CONFIG_IP6_NF_NAT=y
+          CONFIG_IP6_NF_TARGET_MASQUERADE=y
+          CONFIG_NF_NAT_MASQUERADE_IPV6=y
+          CONFIG_NF_NAT_IPV6=y
+          CONFIG_IP_VS=y
+          CONFIG_IP_VS_NFCT=y
+          CONFIG_IP_VS_PROTO_TCP=y
+          CONFIG_IP_VS_PROTO_UDP=y
+          CONFIG_IP_VS_RR=y
+          CONFIG_NETFILTER_XT_MATCH_IPVS=y
+          CONFIG_FANOTIFY=y
+          CONFIG_CHECKPOINT_RESTORE=y
+
+          # KernelSU 3.2.2 (rsuntk/KernelSU, zero manual fs/security hooks)
+          CONFIG_KSU=y
+          CONFIG_KSU_TAMPER_SYSCALL_TABLE=y
+          CONFIG_KSU_LSM_SECURITY_HOOKS=y
+          # CONFIG_KSU_DEBUG is not set
+          # CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED is not set
+          EOF
+
+          if [ "${{ inputs.disable_lto_cfi }}" = "true" ]; then
+            cat << 'EOF' >> arch/arm64/configs/vendor/docker.config
+          # Optional fallback: disable LTO + CFI
+          CONFIG_LTO_NONE=y
+          # CONFIG_LTO_CLANG is not set
+          # CONFIG_CFI_CLANG is not set
+          EOF
+          fi
+
+      - name: Generate and verify final .config (olddefconfig gate)
+        run: |
+          cd "$KERNEL_DIR"
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+          )
+
+          make "${MAKE_ARGS[@]}" vendor/kona-perf_defconfig
+          scripts/kconfig/merge_config.sh -m -O out \
+            out/.config \
+            arch/arm64/configs/vendor/oplus.config \
+            arch/arm64/configs/vendor/docker.config
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "=== Verifying required options survived olddefconfig ==="
+          REQUIRED_Y=(
+            CONFIG_NAMESPACES
+            CONFIG_NET_NS
+            CONFIG_UTS_NS
+            CONFIG_PID_NS
+            CONFIG_SYSVIPC
+            CONFIG_IPC_NS
+            CONFIG_POSIX_MQUEUE
+            CONFIG_USER_NS
+            CONFIG_CGROUPS
+            CONFIG_CPUSETS
+            CONFIG_MEMCG
+            CONFIG_MEMCG_SWAP
+            CONFIG_CGROUP_CPUACCT
+            CONFIG_CGROUP_FREEZER
+            CONFIG_CGROUP_DEVICE
+            CONFIG_CGROUP_PIDS
+            CONFIG_CFS_BANDWIDTH
+            CONFIG_OVERLAY_FS
+            CONFIG_VETH
+            CONFIG_BRIDGE
+            CONFIG_BRIDGE_NETFILTER
+            CONFIG_NF_NAT
+            CONFIG_IP_NF_NAT
+            CONFIG_IP_NF_TARGET_MASQUERADE
+            CONFIG_NF_NAT_MASQUERADE_IPV4
+            CONFIG_NETFILTER_XT_MATCH_CONNTRACK
+            CONFIG_NETFILTER_XT_MATCH_ADDRTYPE
+            CONFIG_SECCOMP
+            CONFIG_KALLSYMS_ALL
+            CONFIG_BLK_DEV_LOOP
+            CONFIG_EXT4_FS
+            CONFIG_OPLUS_SM8250_CHARGER
+            CONFIG_QCA_CLD_WLAN
+            CONFIG_KSU
+            CONFIG_KSU_TAMPER_SYSCALL_TABLE
+            CONFIG_KSU_LSM_SECURITY_HOOKS
+          )
+          FAIL=0
+          for opt in "${REQUIRED_Y[@]}"; do
+            if grep -qx "${opt}=y" out/.config; then
+              echo "  [OK] ${opt}=y"
+            else
+              echo "  [MISSING] ${opt} -> $(grep -E "^(# )?${opt}(=| )" out/.config || echo '<absent>')"
+              FAIL=1
+            fi
+          done
+
+          FORBIDDEN_Y=(
+            CONFIG_ANDROID_PARANOID_NETWORK
+            CONFIG_NETFILTER_XT_MATCH_QTAGUID
+          )
+          for opt in "${FORBIDDEN_Y[@]}"; do
+            if grep -qx "${opt}=y" out/.config; then
+              echo "  [FORBIDDEN] ${opt}=y is unexpectedly enabled!"
+              FAIL=1
+            else
+              echo "  [OK] ${opt} is not enabled"
+            fi
+          done
+
+          if [ "$FAIL" -ne 0 ]; then
+            echo "ERROR: Config verification failed! Aborting before compile."
+            exit 1
+          fi
+
+          cp out/.config "$GITHUB_WORKSPACE/final_docker_ksu.config"
+
+      - name: Compile ARM64 Kernel Image
+        run: |
+          cd "$KERNEL_DIR"
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            KBUILD_BUILD_USER=docker \
+            KBUILD_BUILD_HOST=github \
+            Image
+
+      - name: Verify compiled Image binary (version, ARM64 magic, KSU hash)
+        run: |
+          IMG="$KERNEL_DIR/out/arch/arm64/boot/Image"
+          ls -lh "$IMG"
+          python3 - "$IMG" "${{ inputs.localversion || '-Entropy-1.5-docker-ksu' }}" << 'PYEOF'
+          import re, sys
+
+          img_path, localver = sys.argv[1], sys.argv[2]
+          with open(img_path, "rb") as f:
+              data = f.read()
+
+          assert data[56:60] == b"ARMd", f"Invalid ARM64 Image magic: {data[56:60]!r}"
+          print(f"[OK] Valid uncompressed ARM64 Image (size={len(data)} bytes, magic=ARMd)")
+
+          m = re.search(rb"Linux version 4\.19\.325[^\x00\n]{0,220}", data)
+          assert m, "Could not find Linux version 4.19.325 banner in Image!"
+          banner = m.group(0).decode("ascii", errors="replace")
+          print(f"[OK] Banner: {banner}")
+          assert localver in banner, f"Expected localversion {localver!r} in banner!"
+
+          ksu_hash = b"c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6"
+          assert ksu_hash in data, "Official KernelSU 3.2.2 manager signature hash NOT found in Image!"
+          print("[OK] Official KernelSU 3.2.2 manager signature hash verified in Image!")
+          PYEOF
+
+      - name: Package AnyKernel3 flashable zip (Image only, preserves dtbo/dtb/ramdisk)
+        run: |
+          rm -rf "$GITHUB_WORKSPACE/AnyKernel3" "$GITHUB_WORKSPACE/release"
+          mkdir -p "$GITHUB_WORKSPACE/release"
+          git clone --depth 1 --branch realme-sm8250 \
+            https://github.com/ermyltsor/AnyKernel3.git \
+            "$GITHUB_WORKSPACE/AnyKernel3"
+
+          LOCALVER="${{ inputs.localversion || '-Entropy-1.5-docker-ksu' }}"
+          BUILD_DATE="$(date -u +%Y%m%d-%H%M)"
+          ZIP_NAME="AnyKernel3-RMX3366-4.19.325${LOCALVER}-${BUILD_DATE}.zip"
+
+          cp "$KERNEL_DIR/out/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/AnyKernel3/Image"
+          sed -i "s/^kernel\.string=.*/kernel.string=RMX3366 4.19.325${LOCALVER} (Docker + KSU 3.2.2)/" \
+            "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
+
+          cd "$GITHUB_WORKSPACE/AnyKernel3"
+          zip -r9 "$GITHUB_WORKSPACE/release/$ZIP_NAME" . \
+            -x '*.git*' 'README.md' '*placeholder'
+
+          cd "$GITHUB_WORKSPACE/release"
+          cp "$GITHUB_WORKSPACE/final_docker_ksu.config" .
+          sha256sum "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+          ls -lh
+          cat "${ZIP_NAME}.sha256"
+          unzip -l "$ZIP_NAME"
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RMX3366-Docker-KSU-Kernel
+          path: |
+            release/AnyKernel3-*.zip
+            release/AnyKernel3-*.zip.sha256
+            release/final_docker_ksu.config
+          retention-days: 30
