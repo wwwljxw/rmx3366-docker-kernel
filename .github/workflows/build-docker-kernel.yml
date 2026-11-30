@@ -156,8 +156,29 @@ jobs:
 
               cgroup_c.write_text(src, encoding="utf-8")
               print("Successfully patched kernel/cgroup/cgroup.c")
+
+          # Fix upstream 4.19-cip merge omission in fs/notify/fanotify/fanotify.c
+          # (exposed when CONFIG_FANOTIFY=y: missing `struct mem_cgroup *old_memcg;`)
+          fanotify_c = kdir / "fs/notify/fanotify/fanotify.c"
+          fsrc = fanotify_c.read_text(encoding="utf-8")
+          if "struct mem_cgroup *old_memcg;" in fsrc:
+              print("fanotify.c old_memcg declaration already present, skipping.")
+          else:
+              fan_target = (
+                  "\tstruct fanotify_event_info *event = NULL;\n"
+                  "\tgfp_t gfp = GFP_KERNEL_ACCOUNT;\n"
+              )
+              fan_replacement = (
+                  "\tstruct fanotify_event_info *event = NULL;\n"
+                  "\tgfp_t gfp = GFP_KERNEL_ACCOUNT;\n"
+                  "\tstruct mem_cgroup *old_memcg;\n"
+              )
+              assert fsrc.count(fan_target) == 1, f"Expected 1 fanotify.c match, found {fsrc.count(fan_target)}"
+              fsrc = fsrc.replace(fan_target, fan_replacement, 1)
+              fanotify_c.write_text(fsrc, encoding="utf-8")
+              print("Successfully patched fs/notify/fanotify/fanotify.c")
           PYEOF
-          git -C "$KERNEL_DIR" diff kernel/cgroup/cgroup.c
+          git -C "$KERNEL_DIR" diff kernel/cgroup/cgroup.c fs/notify/fanotify/fanotify.c
 
       - name: Write vendor/docker.config and localversion-entropy
         run: |
